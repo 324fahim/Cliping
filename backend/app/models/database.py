@@ -128,32 +128,31 @@ def update_video(video_id: str, **fields: Any) -> None:
         )
 
 
+VIDEO_COLUMNS_NO_TRANSCRIPT = (
+    "id, title, source_type, source_url, filename, size_bytes, metadata, "
+    "status, stage, progress, error, options, highlight_method, created_at, updated_at"
+)
+
+
 def get_video(video_id: str, include_transcript: bool = False) -> dict[str, Any] | None:
+    cols = "*" if include_transcript else VIDEO_COLUMNS_NO_TRANSCRIPT
     with get_db() as db:
-        row = db.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
-    data = _row_to_dict(row)
-    if data and not include_transcript:
-        data.pop("transcript", None)
-    return data
+        row = db.execute(f"SELECT {cols} FROM videos WHERE id = ?", (video_id,)).fetchone()
+    return _row_to_dict(row)
 
 
 def list_videos(limit: int = 100) -> list[dict[str, Any]]:
+    prefixed = ", ".join(f"v.{col.strip()}" for col in VIDEO_COLUMNS_NO_TRANSCRIPT.split(","))
     with get_db() as db:
         rows = db.execute(
-            "SELECT v.*, (SELECT COUNT(*) FROM clips c WHERE c.video_id = v.id "
+            f"SELECT {prefixed}, (SELECT COUNT(*) FROM clips c WHERE c.video_id = v.id "
             "AND c.status = 'ready') AS clip_count, "
             "(SELECT c.thumbnail FROM clips c WHERE c.video_id = v.id AND "
             "c.thumbnail IS NOT NULL ORDER BY c.idx LIMIT 1) AS cover "
             "FROM videos v ORDER BY v.created_at DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    videos = []
-    for row in rows:
-        data = _row_to_dict(row)
-        assert data is not None
-        data.pop("transcript", None)
-        videos.append(data)
-    return videos
+    return [_row_to_dict(row) for row in rows if row is not None]  # type: ignore[misc]
 
 
 def delete_video(video_id: str) -> None:

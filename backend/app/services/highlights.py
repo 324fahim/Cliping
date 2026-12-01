@@ -145,27 +145,59 @@ def heuristic_highlights(
     if not sentences:
         return _energy_only(energy, duration, count, min_len, max_len)
 
+    # Pre-compute per-sentence metrics with prefix sums so 30+ hour videos score in O(1) per window.
+    n = len(sentences)
+    sent_scores = [_text_score(s["text"]) for s in sentences]
+    sent_words = [len(s["text"].split()) for s in sentences]
+    sent_ends = [1.0 if SENTENCE_END.search(s["text"]) else 0.0 for s in sentences]
+    sent_filler = [1.5 if FILLER_START.match(s["text"]) else 0.0 for s in sentences]
+
+    score_prefix = [0.0] * (n + 1)
+    words_prefix = [0] * (n + 1)
+    for k in range(n):
+        score_prefix[k + 1] = score_prefix[k] + sent_scores[k]
+        words_prefix[k + 1] = words_prefix[k] + sent_words[k]
+
+    # Prefix sums for O(1) mean and std of audio energy.
+    has_energy = energy is not None and energy.size > 0
+    if has_energy:
+        e_arr = energy.astype(np.float64)
+        e_sum = np.concatenate(([0.0], np.cumsum(e_arr)))
+        e_sq = np.concatenate(([0.0], np.cumsum(e_arr * e_arr)))
+        e_len = e_arr.size
+
     target = (min_len + max_len) / 2
     candidates: list[Highlight] = []
-    for i, first in enumerate(sentences):
-        text_parts = []
-        for j in range(i, len(sentences)):
-            text_parts.append(sentences[j]["text"])
+    for i in range(n):
+        first = sentences[i]
+        hook_bonus = 1.5 * sent_scores[i]
+        filler_penalty = sent_filler[i]
+        s_idx = int(first["start"])
+        for j in range(i, n):
             length = sentences[j]["end"] - first["start"]
             if length > max_len:
                 break
             if length < min_len:
                 continue
 
-            text = " ".join(text_parts)
-            words = len(text.split())
-            mean_energy, var_energy = _energy(energy, first["start"], sentences[j]["end"])
+            words = words_prefix[j + 1] - words_prefix[i]
+            window_text_score = score_prefix[j + 1] - score_prefix[i]
+            if has_energy:
+                a = max(0, min(s_idx, e_len))
+                b = max(a + 1, min(int(np.ceil(sentences[j]["end"])), e_len))
+                cnt = b - a
+                if cnt > 0 and b <= e_len:
+                    mean_energy = float((e_sum[b] - e_sum[a]) / cnt)
+                    var = float((e_sq[b] - e_sq[a]) / cnt) - mean_energy * mean_energy
+                    var_energy = float(np.sqrt(var)) if var > 0 else 0.0
+                else:
+                    mean_energy, var_energy = 0.5, 0.0
+            else:
+                mean_energy, var_energy = 0.5, 0.0
 
-            hook_bonus = 1.5 * _text_score(first["text"])          # strong opening
-            body = _text_score(text) / max(length / 30, 1)           # density of interest
+            body = window_text_score / max(length / 30, 1)           # density of interest
             density = min(words / length, 4.0) / 4.0                 # talkative > silent
-            ending = 1.0 if SENTENCE_END.search(sentences[j]["text"]) else 0.0
-            filler_penalty = 1.5 if FILLER_START.match(first["text"]) else 0.0
+            ending = sent_ends[j]
             length_fit = 1 - abs(length - target) / max(target, 1)
 
             score = (
@@ -175,7 +207,7 @@ def heuristic_highlights(
             candidates.append(Highlight(
                 start=first["start"],
                 end=sentences[j]["end"],
-                title=_make_title(first["text"]),
+                title="",
                 hook=first["text"][:160],
                 reason="",
                 score=score,
@@ -191,6 +223,7 @@ def heuristic_highlights(
         for c in chosen:
             normalised = 0.6 + 0.39 * ((c.score - worst) / (best - worst) if best != worst else 1)
             c.score = round(normalised * 100)
+            c.title = _make_title(c.hook)
             c.reason = _explain(c, energy)
     return chosen
 
@@ -257,13 +290,37 @@ Transcript (format: [start-end] text):
 """
 
 
-def _transcript_for_prompt(transcript: dict, max_chars: int = 120_000) -> str:
-    lines = [
-        f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}"
-        for s in _sentences(transcript)
-    ]
+def _transcript_for_prompt(
+    transcript: dict,
+    energy: np.ndarray | None,
+    duration: float,
+    count: int,
+    min_len: float,
+    max_len: float,
+    max_chars: int = 120_000,
+) -> str:
+    sentences = _sentences(transcript)
+    lines = [f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}" for s in sentences]
     text = "\n".join(lines)
-    return text[:max_chars]
+    if len(text) <= max_chars:
+        return text
+
+    # For very long videos (e.g. 30+ hours), pre-filter the top candidate windows across
+    # the entire timeline so the LLM sees moments from start to finish without truncation.
+    shortlist = heuristic_highlights(
+        transcript, energy, duration, count=max(count * 6, 40), min_len=min_len, max_len=max_len
+    )
+    shortlist.sort(key=lambda h: h.start)
+    blocks: list[str] = []
+    for h in shortlist:
+        seg_lines = [
+            f"[{s['start']:.1f}-{s['end']:.1f}] {s['text']}"
+            for s in sentences
+            if s["end"] >= h.start and s["start"] <= h.end
+        ]
+        if seg_lines:
+            blocks.append("\n".join(seg_lines))
+    return "\n---\n".join(blocks)[:max_chars]
 
 
 def _call_gemini(prompt: str) -> str:
@@ -310,14 +367,14 @@ def _snap(value: float, boundaries: list[float]) -> float:
     return min(boundaries, key=lambda b: abs(b - value))
 
 
-def llm_highlights(transcript, duration, count, min_len, max_len) -> list[Highlight]:
+def llm_highlights(transcript, energy, duration, count, min_len, max_len) -> list[Highlight]:
     provider = llm_provider()
     if provider is None:
         return []
 
     prompt = PROMPT.format(
         count=count, min_len=min_len, max_len=max_len,
-        transcript=_transcript_for_prompt(transcript),
+        transcript=_transcript_for_prompt(transcript, energy, duration, count, min_len, max_len),
     )
     raw = _call_gemini(prompt) if provider == "gemini" else _call_openai(prompt)
     raw = re.sub(r"^```(json)?|```$", "", raw.strip(), flags=re.M).strip()
@@ -366,7 +423,7 @@ def find_highlights(transcript, energy, duration, count, min_len, max_len) -> tu
     provider = llm_provider()
     if provider and transcript.get("segments"):
         try:
-            highlights = llm_highlights(transcript, duration, count, min_len, max_len)
+            highlights = llm_highlights(transcript, energy, duration, count, min_len, max_len)
             if highlights:
                 return sorted(highlights, key=lambda h: h.score, reverse=True), provider
         except Exception as exc:  # network / quota / parsing errors

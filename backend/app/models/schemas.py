@@ -4,9 +4,9 @@ from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 
 class ProcessOptions(BaseModel):
-    num_clips: int = Field(default=5, ge=1, le=15)
+    num_clips: int = Field(default=5, ge=1, le=50)
     min_duration: int = Field(default=20, ge=5, le=180)
-    max_duration: int = Field(default=60, ge=10, le=300)
+    max_duration: int = Field(default=60, ge=10, le=600)
     aspect_ratio: str = Field(default="9:16", pattern=r"^(9:16|1:1|16:9)$")
     captions: bool = True
     caption_style: str = Field(default="bold", pattern=r"^(bold|minimal|neon)$")

@@ -64,9 +64,11 @@ The first transcription downloads the Whisper model (~150 MB for `base`). Set
 | GET | `/api/clips/{id}/download` | Download a rendered clip |
 | GET | `/api/system/status` | Which capabilities are available |
 
-Processing options: `num_clips` (1–15), `min_duration` / `max_duration` (seconds),
+Processing options: `num_clips` (1–50), `min_duration` / `max_duration` (seconds),
 `aspect_ratio` (`9:16` \| `1:1` \| `16:9`), `captions`, `caption_style`
 (`bold` \| `minimal` \| `neon`), `face_tracking`, `language` (e.g. `en`, or `null` for auto).
+
+Supports long-form videos (30+ hours / up to 50 GB by default) by streaming audio in 30-minute chunks, caching transcripts for fast regeneration, and using FFmpeg fast-seek for face tracking.
 
 ## Storage
 

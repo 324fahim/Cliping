@@ -86,9 +86,9 @@ async def upload_video(
 
     try:
         with file_path.open("wb") as destination:
-            while chunk := await file.read(1024 * 1024):
+            while chunk := await file.read(4 * 1024 * 1024):
                 total_size += len(chunk)
-                if total_size > MAX_FILE_SIZE:
+                if MAX_FILE_SIZE and total_size > MAX_FILE_SIZE:
                     raise HTTPException(
                         status_code=413,
                         detail=f"Video is too large. Maximum size is {MAX_FILE_SIZE // (1024 * 1024)} MB.",

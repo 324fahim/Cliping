@@ -7,13 +7,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
-from app.core.config import CLIPS_DIR, MAX_VIDEO_DURATION, MAX_WORKERS, UPLOAD_DIR, WORK_DIR
+from app.core.config import (
+    AUDIO_CHUNK_SECONDS,
+    CLIPS_DIR,
+    MAX_VIDEO_DURATION,
+    MAX_WORKERS,
+    UPLOAD_DIR,
+    WORK_DIR,
+)
 from app.models import database as db
 from app.services.download_service import download_video
 from app.services.highlights import find_highlights
 from app.services.renderer import render_clip
-from app.services.transcription import text_in_range, transcribe, words_in_range
-from app.services.video_service import audio_energy_per_second, extract_audio, extract_video_metadata
+from app.services.transcription import text_in_range, transcribe_chunks, words_in_range
+from app.services.video_service import (
+    audio_energy_for_chunks,
+    extract_audio_chunks,
+    extract_video_metadata,
+)
 
 log = logging.getLogger("clipforge.pipeline")
 
@@ -26,11 +37,13 @@ class Progress:
     def __init__(self, video_id: str):
         self.video_id = video_id
         self._last = -1.0
+        self._last_stage = ""
 
     def set(self, stage: str, start: float, end: float, fraction: float = 0.0, status: str = "processing") -> None:
         value = round(start + (end - start) * max(0.0, min(fraction, 1.0)), 1)
-        if abs(value - self._last) >= 0.5 or fraction in (0.0, 1.0):
+        if abs(value - self._last) >= 0.5 or stage != self._last_stage or fraction in (0.0, 1.0):
             self._last = value
+            self._last_stage = stage
             db.update_video(self.video_id, stage=stage, progress=value, status=status)
 
 
@@ -50,7 +63,7 @@ def _run_safe(video_id: str) -> None:
 
 
 def _run(video_id: str) -> None:
-    video = db.get_video(video_id)
+    video = db.get_video(video_id, include_transcript=True)
     if video is None:
         return
     options = video.get("options") or {}
@@ -66,7 +79,7 @@ def _run(video_id: str) -> None:
             on_progress=lambda f: progress.set("Downloading video", 0, 15, f, status="downloading"),
         )
         db.update_video(video_id, filename=path.name, title=title, size_bytes=path.stat().st_size)
-        video = db.get_video(video_id)
+        video = db.get_video(video_id, include_transcript=True)
         assert video is not None
 
     source = UPLOAD_DIR / video["filename"]
@@ -78,25 +91,51 @@ def _run(video_id: str) -> None:
     metadata = extract_video_metadata(source)
     db.update_video(video_id, metadata=metadata)
     duration = metadata["duration_seconds"]
-    if duration > MAX_VIDEO_DURATION:
-        raise ValueError(f"Video is longer than the {MAX_VIDEO_DURATION // 60}-minute limit.")
+    if MAX_VIDEO_DURATION and duration > MAX_VIDEO_DURATION:
+        raise ValueError(f"Video is longer than the {MAX_VIDEO_DURATION // 3600}-hour limit.")
     if duration < 3:
         raise ValueError("Video is too short to clip (minimum 3 seconds).")
 
-    # 3. Transcribe
+    # 3. Transcribe (reusing cached transcript when regenerating with same language)
+    cached_transcript = video.get("transcript")
+    requested_lang = options.get("language") or None
+    can_reuse_transcript = (
+        isinstance(cached_transcript, dict)
+        and bool(cached_transcript.get("segments"))
+        and (requested_lang is None or cached_transcript.get("language") == requested_lang)
+    )
+
     transcript: dict = {"language": None, "segments": []}
     energy = None
     if metadata.get("has_audio"):
-        progress.set("Extracting audio", 17, 20)
-        audio = extract_audio(source, work_dir / "audio.wav")
-        energy = audio_energy_per_second(audio)
+        if can_reuse_transcript:
+            transcript = cached_transcript  # type: ignore[assignment]
+            progress.set("Using cached transcript", 54, 55, 1.0)
+        else:
+            progress.set("Extracting audio chunks", 17, 20)
+            chunks = extract_audio_chunks(source, work_dir / "chunks", chunk_seconds=AUDIO_CHUNK_SECONDS)
+            energy = audio_energy_for_chunks(chunks)
 
-        progress.set("Transcribing speech (first run downloads the model)", 20, 55)
-        transcript = transcribe(
-            audio, duration, language=options.get("language"),
-            on_progress=lambda f: progress.set("Transcribing speech", 20, 55, f),
-        )
-        db.update_video(video_id, transcript=transcript)
+            total_chunks = len(chunks)
+            initial_label = (
+                f"Transcribing chunk 1 of {total_chunks}"
+                if total_chunks > 1
+                else "Transcribing speech (first run downloads the model)"
+            )
+            progress.set(initial_label, 20, 55)
+
+            def _on_transcribe_progress(frac: float, idx: int, total: int) -> None:
+                label = f"Transcribing chunk {idx} of {total}" if total > 1 else "Transcribing speech"
+                progress.set(label, 20, 55, frac)
+
+            transcript = transcribe_chunks(
+                chunks,
+                duration,
+                language=requested_lang,
+                on_progress=_on_transcribe_progress,
+                cleanup_chunks=True,
+            )
+            db.update_video(video_id, transcript=transcript)
 
     # 4. Highlights
     progress.set("Finding the best moments", 55, 60)

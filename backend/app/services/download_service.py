@@ -30,8 +30,8 @@ def download_video(
 
     def match_filter(info: dict, *, incomplete: bool) -> str | None:
         duration = info.get("duration")
-        if duration and duration > MAX_VIDEO_DURATION:
-            return f"Video is longer than {MAX_VIDEO_DURATION // 60} minutes."
+        if MAX_VIDEO_DURATION and duration and duration > MAX_VIDEO_DURATION:
+            return f"Video is longer than {MAX_VIDEO_DURATION // 3600} hours."
         if info.get("is_live"):
             return "Live streams are not supported."
         return None
@@ -45,10 +45,11 @@ def download_video(
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "max_filesize": MAX_FILE_SIZE * 4,
         "match_filter": match_filter,
         "progress_hooks": [hook],
     }
+    if MAX_FILE_SIZE:
+        options["max_filesize"] = MAX_FILE_SIZE
 
     try:
         with yt_dlp.YoutubeDL(options) as ydl:

@@ -18,8 +18,10 @@ for _directory in (UPLOAD_DIR, CLIPS_DIR, WORK_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
-MAX_FILE_SIZE = int(os.getenv("MAX_FILE_SIZE_MB", "500")) * 1024 * 1024
-MAX_VIDEO_DURATION = int(os.getenv("MAX_VIDEO_DURATION_SECONDS", str(3 * 60 * 60)))
+# Default 50 GB / 36 hours (set to 0 for unlimited)
+MAX_FILE_SIZE = int(os.getenv("MAX_FILE_SIZE_MB", "51200")) * 1024 * 1024
+MAX_VIDEO_DURATION = int(os.getenv("MAX_VIDEO_DURATION_SECONDS", str(36 * 60 * 60)))
+AUDIO_CHUNK_SECONDS = int(os.getenv("AUDIO_CHUNK_SECONDS", "1800"))  # 30-min chunks
 
 CORS_ORIGINS = [
     origin.strip()

@@ -10,7 +10,7 @@ import numpy as np
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def run_ffmpeg(args: list[str], cwd: Path | None = None, timeout: int = 3600) -> None:
+def run_ffmpeg(args: list[str], cwd: Path | None = None, timeout: int | None = None) -> None:
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args]
     result = subprocess.run(
         command,
@@ -43,7 +43,7 @@ def extract_video_metadata(file_path: Path) -> dict:
         capture_output=True,
         text=True,
         check=True,
-        timeout=60,
+        timeout=120,
         creationflags=_CREATION_FLAGS,
     )
 
@@ -93,8 +93,42 @@ def extract_audio(video_path: Path, output_path: Path) -> Path:
     return output_path
 
 
-def audio_energy_per_second(wav_path: Path) -> np.ndarray:
-    """Return RMS loudness (0..1, normalised) for each second of a 16 kHz mono WAV."""
+def extract_audio_chunks(
+    video_path: Path, output_dir: Path, chunk_seconds: int = 1800
+) -> list[tuple[Path, float]]:
+    """Extract 16 kHz mono WAV in chunks so 30+ hour videos stay under WAV limits and low RAM.
+
+    Returns a list of ``(chunk_path, start_offset_seconds)`` with exact sample-counted offsets.
+    """
+    import wave
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pattern = str(output_dir / "chunk_%04d.wav")
+    run_ffmpeg([
+        "-i", str(video_path),
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-c:a", "pcm_s16le",
+        "-f", "segment",
+        "-segment_time", str(chunk_seconds),
+        "-reset_timestamps", "1",
+        pattern,
+    ])
+
+    chunk_files = sorted(output_dir.glob("chunk_*.wav"))
+    chunks: list[tuple[Path, float]] = []
+    offset = 0.0
+    for chunk_path in chunk_files:
+        with wave.open(str(chunk_path), "rb") as wav:
+            dur = wav.getnframes() / float(wav.getframerate() or 16000)
+        if dur > 0:
+            chunks.append((chunk_path, offset))
+            offset += dur
+    return chunks
+
+
+def _chunk_rms_per_second(wav_path: Path) -> np.ndarray:
     import wave
 
     with wave.open(str(wav_path), "rb") as wav:
@@ -103,14 +137,31 @@ def audio_energy_per_second(wav_path: Path) -> np.ndarray:
 
     samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
     if samples.size == 0:
-        return np.zeros(1)
+        return np.zeros(0, dtype=np.float32)
 
     seconds = int(np.ceil(samples.size / sample_rate))
     padded = np.zeros(seconds * sample_rate, dtype=np.float32)
     padded[: samples.size] = samples
-    rms = np.sqrt(np.mean(padded.reshape(seconds, sample_rate) ** 2, axis=1))
+    return np.sqrt(np.mean(padded.reshape(seconds, sample_rate) ** 2, axis=1))
 
-    peak = np.percentile(rms, 98) or 1.0
+
+def audio_energy_per_second(wav_path: Path) -> np.ndarray:
+    """Return RMS loudness (0..1, normalised) for each second of a 16 kHz mono WAV."""
+    rms = _chunk_rms_per_second(wav_path)
+    if rms.size == 0:
+        return np.zeros(1, dtype=np.float32)
+    peak = float(np.percentile(rms, 98)) or 1.0
+    return np.clip(rms / peak, 0, 1)
+
+
+def audio_energy_for_chunks(chunks: list[tuple[Path, float]]) -> np.ndarray:
+    """Compute per-second normalised RMS loudness across chunked WAV files using minimal RAM."""
+    parts = [_chunk_rms_per_second(path) for path, _ in chunks]
+    parts = [p for p in parts if p.size > 0]
+    if not parts:
+        return np.zeros(1, dtype=np.float32)
+    rms = np.concatenate(parts)
+    peak = float(np.percentile(rms, 98)) or 1.0
     return np.clip(rms / peak, 0, 1)
 
 

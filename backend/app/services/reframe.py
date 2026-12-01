@@ -45,56 +45,65 @@ def output_size(src_w: int, src_h: int, aspect: str) -> tuple[int, int, int, int
     return crop_w, crop_h, _even(crop_w * scale), _even(crop_h * scale)
 
 
-def _detect_faces(video_path: Path, start: float, end: float, fps: float = 2.0) -> list[tuple[float, float, float] | None]:
-    """Sample frames and return per-sample (cx, cy, size) of the main face in 0..1 coords."""
+def _detect_faces(
+    video_path: Path, src_w: int, src_h: int, start: float, end: float, fps: float = 2.0
+) -> list[tuple[float, float, float] | None]:
+    """Sample frames via fast FFmpeg input-seek and return (cx, cy, size) in 0..1 coords."""
+    import subprocess
     import cv2
+
+    duration = max(end - start, 0.5)
+    sw = 480
+    sh = _even(src_h * (sw / max(src_w, 1)))
+    frame_bytes = sw * sh
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{start:.3f}",
+            "-i", str(video_path),
+            "-t", f"{duration:.3f}",
+            "-vf", f"fps={fps},scale={sw}:{sh}",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+    )
 
     cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     profile = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
-
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
-        return []
-
-    source_fps = capture.get(cv2.CAP_PROP_FPS) or 30
-    capture.set(cv2.CAP_PROP_POS_MSEC, start * 1000)
-    step = max(int(round(source_fps / fps)), 1)
-    total = int((end - start) * source_fps)
+    min_size = max(int(min(sw, sh) * 0.07), 20)
 
     results: list[tuple[float, float, float] | None] = []
     previous: tuple[float, float, float] | None = None
-    for index in range(total):
-        if not capture.grab():
-            break
-        if index % step:
-            continue
-        ok, frame = capture.retrieve()
-        if not ok:
-            break
-        h, w = frame.shape[:2]
-        scale = 480 / max(w, 1)
-        small = cv2.resize(frame, (480, max(int(h * scale), 1)))
-        gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
-        min_size = max(int(min(small.shape[:2]) * 0.07), 20)
-        faces = cascade.detectMultiScale(gray, 1.15, 5, minSize=(min_size, min_size))
-        if len(faces) == 0:
-            faces = profile.detectMultiScale(gray, 1.15, 5, minSize=(min_size, min_size))
+    try:
+        assert proc.stdout is not None
+        while True:
+            raw = proc.stdout.read(frame_bytes)
+            if len(raw) < frame_bytes:
+                break
+            gray = cv2.equalizeHist(np.frombuffer(raw, dtype=np.uint8).reshape((sh, sw)))
+            faces = cascade.detectMultiScale(gray, 1.15, 5, minSize=(min_size, min_size))
+            if len(faces) == 0:
+                faces = profile.detectMultiScale(gray, 1.15, 5, minSize=(min_size, min_size))
 
-        if len(faces) == 0:
-            results.append(None)
-            continue
+            if len(faces) == 0:
+                results.append(None)
+                continue
 
-        sh, sw = gray.shape[:2]
-        candidates = [((x + fw / 2) / sw, (y + fh / 2) / sh, fw / sw) for x, y, fw, fh in faces]
-        if previous is not None:
-            # Prefer big faces, but keep following the same person (less jumping).
-            best = max(candidates, key=lambda c: c[2] * 3 - abs(c[0] - previous[0]))
-        else:
-            best = max(candidates, key=lambda c: c[2])
-        previous = best
-        results.append(best)
+            candidates = [((x + fw / 2) / sw, (y + fh / 2) / sh, fw / sw) for x, y, fw, fh in faces]
+            if previous is not None:
+                best = max(candidates, key=lambda c: c[2] * 3 - abs(c[0] - previous[0]))
+            else:
+                best = max(candidates, key=lambda c: c[2])
+            previous = best
+            results.append(best)
+    finally:
+        proc.kill()
+        proc.wait()
 
-    capture.release()
     return results
 
 
@@ -175,7 +184,7 @@ def plan_crop(
         return CropPlan(crop_w, crop_h, out_w, out_h, center_x, center_y, True, False)
 
     try:
-        samples = _detect_faces(video_path, start, end)
+        samples = _detect_faces(video_path, src_w, src_h, start, end)
     except Exception as exc:  # OpenCV missing or decoding problem
         log.warning("Face tracking unavailable, using center crop: %s", exc)
         samples = []
